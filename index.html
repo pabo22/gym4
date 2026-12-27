@@ -2216,57 +2216,65 @@
 
   // Einfache Anfragen (Text-Body, Parameter in der URL), damit der Browser keine Vorab-Anfrage braucht
   let ntfyError = '';   // Grund des letzten Fehlschlags: blocked, timeout oder HTTP-Status
-  let ntfyVia = 0;      // Weg, über den die letzte Nachricht rausging (1, 2 oder 3), für die Fehlersuche
+  let ntfyVia = 0;      // Weg, über den die letzte Nachricht rausging (1 bis 4), für die Fehlersuche
+  // Versandwege, in dieser Reihenfolge:
+  //   1  GET  /<kanal>/publish?…  mit Antwort  (Safari liest GET-Antworten von ntfy zuverlässig)
+  //   2  POST /<kanal>/<kennung>   mit Antwort
+  //   3  POST ohne Antwort (no-cors): erreicht ntfy, aber ohne Bestätigung
+  //   4  Bild-Aufruf der GET-Adresse: wie ein Seitenaufruf, ohne Bestätigung
+  // Alle Wege nutzen dieselbe Kennung (sid). Kommt eine Nachricht doppelt an, ersetzt sie die erste.
   async function ntfy(path, { method = 'POST', body, params } = {}) {
     const topic = encodeURIComponent(state.ntfy.topic);
     const qs = params ? `?${new URLSearchParams(params)}` : '';
-    const url = `${NTFY_SERVER}/${topic}${path}${qs}`;
-    // Bewusst ohne cache-Option und ohne eigene Kopfzeilen: Safari hängt sonst Kopfzeilen an,
-    // die eine Vorab-Anfrage erzwingen bzw. den Versand ohne Antwort ganz verbieten.
-    const attempt = async extra => {
+    const postUrl = `${NTFY_SERVER}/${topic}${path}${qs}`;
+    let getUrl = postUrl;
+    if (method !== 'GET') {
+      const q = new URLSearchParams(params || {});
+      if (typeof body === 'string' && body) q.set('message', body);
+      const seq = path.match(/^\/([-_A-Za-z0-9]{1,64})$/);
+      if (seq) q.set('sid', seq[1]);
+      getUrl = `${NTFY_SERVER}/${topic}/publish?${q}`;
+    }
+    // Ohne cache-Option und ohne eigene Kopfzeilen, damit Safari keine Vorab-Anfrage braucht
+    const attempt = async (url, extra) => {
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 8000);
-      try { return await fetch(url, { method, body, signal: ctrl.signal, ...extra }); }
+      try { return await fetch(url, { signal: ctrl.signal, ...extra }); }
       finally { clearTimeout(timeout); }
+    };
+    const confirmed = (res, via) => {
+      ntfyVia = via;
+      if (!res.ok) ntfyError = `http:${res.status}`;
+      return res.ok;
     };
     ntfyError = '';
     ntfyVia = 0;
-    // Weg 1: normale Anfrage mit Antwort
-    try {
-      const res = await attempt({});
-      if (!res.ok) ntfyError = `http:${res.status}`;
-      ntfyVia = 1;
-      return res.ok;
-    } catch (err) {
-      if (err && err.name === 'AbortError') { ntfyError = 'timeout'; return false; }
+
+    try { return confirmed(await attempt(getUrl, {}), 1); }
+    catch (err) { if (err && err.name === 'AbortError') { ntfyError = 'timeout'; return false; } }
+
+    if (method !== 'GET') {
+      try { return confirmed(await attempt(postUrl, { method, body }), 2); }
+      catch (err) { if (err && err.name === 'AbortError') { ntfyError = 'timeout'; return false; } }
+      try { await attempt(postUrl, { method, body, mode: 'no-cors' }); ntfyVia = 3; return true; }
+      catch (_) { /* weiter mit Weg 4 */ }
+    } else {
+      try { await attempt(getUrl, { mode: 'no-cors' }); ntfyVia = 3; return true; }
+      catch (_) { /* weiter mit Weg 4 */ }
     }
-    // Weg 2: Anfrage zustellen, ohne die Antwort zu lesen
-    try {
-      await attempt({ mode: 'no-cors' });
-      ntfyVia = 2;
-      return true;
-    } catch (_) { /* weiter mit Weg 3 */ }
-    // Weg 3: wie ein normaler Seitenaufruf (ntfy nimmt Nachrichten auch per GET an).
-    // Nur auf der eigenen Web-App-Seite, in eingebetteten Ansichten ist das ohnehin gesperrt.
+
+    // Weg 4 nur auf der eigenen Web-App-Seite, in eingebetteten Ansichten ist das ohnehin gesperrt
     if (/github\.io$/.test(location.hostname) || location.protocol === 'file:') {
-      let getUrl = url;
-      if (method !== 'GET') {
-        const q = new URLSearchParams(params || {});
-        if (typeof body === 'string' && body) q.set('message', body);
-        const seq = path.match(/^\/([-_A-Za-z0-9]{1,64})$/);
-        if (seq) q.set('sid', seq[1]);   // feste Kennung, wie beim Versand über Weg 1
-        getUrl = `${NTFY_SERVER}/${topic}/publish?${q}`;
-      }
       const sent = await new Promise(resolve => {
         const img = new Image();
         img.referrerPolicy = 'no-referrer';
         const done = ok => { clearTimeout(t); img.onload = img.onerror = null; resolve(ok); };
         const t = setTimeout(() => done(false), 8000);
-        // ntfy antwortet mit Text statt Bild: auch "onerror" heißt hier, dass die Anfrage angekommen ist
+        // ntfy antwortet mit Text statt Bild, darum zählt auch "onerror" als abgeschickt
         img.onload = img.onerror = () => done(true);
         img.src = getUrl;
       });
-      if (sent) { ntfyVia = 3; return true; }
+      if (sent) { ntfyVia = 4; return true; }
       ntfyError = 'timeout';
       return false;
     }
@@ -2433,7 +2441,7 @@
     testBtn.disabled = false;
     testStatus.classList.toggle('is-warn', !ok);
     testStatus.textContent = ok
-      ? (ntfyVia === 1 ? 'Gesendet. Das Banner sollte gleich erscheinen.' : `Abgeschickt über Weg ${ntfyVia}, ohne Bestätigung von ntfy. Das Banner sollte gleich erscheinen.`)
+      ? (ntfyVia <= 2 ? `Gesendet und von ntfy bestätigt (Weg ${ntfyVia}). Das Banner sollte gleich erscheinen.` : `Abgeschickt über Weg ${ntfyVia}, ohne Bestätigung von ntfy. Das Banner sollte gleich erscheinen.`)
       : ntfyErrorText();
   });
 
@@ -2466,10 +2474,12 @@
     line('Seite', true, `${location.origin || location.protocol} · online: ${navigator.onLine ? 'ja' : 'nein'}`);
     let x = await timed(sig => fetch(`${NTFY_SERVER}/v1/health`, { signal: sig }));
     line('1 Abruf', !x.err && x.r.ok, x.err ? errText(x.err) : `HTTP ${x.r.status} · ${x.ms} ms`);
+    x = await timed(sig => fetch(`${NTFY_SERVER}/${topic}/publish?firebase=no&cache=no&title=Verbindungstest&message=test`, { signal: sig }));
+    line('2 Senden per GET', !x.err && x.r.ok, x.err ? errText(x.err) : `HTTP ${x.r.status} · ${x.ms} ms`);
     x = await timed(sig => fetch(probe, { method: 'POST', body: 'test', signal: sig }));
-    line('2 Senden', !x.err && x.r.ok, x.err ? errText(x.err) : `HTTP ${x.r.status} · ${x.ms} ms`);
+    line('3 Senden per POST', !x.err && x.r.ok, x.err ? errText(x.err) : `HTTP ${x.r.status} · ${x.ms} ms`);
     x = await timed(sig => fetch(probe, { method: 'POST', body: 'test', mode: 'no-cors', signal: sig }));
-    line('3 Senden ohne Antwort', !x.err, x.err ? errText(x.err) : `${x.ms} ms`);
+    line('4 POST ohne Antwort', !x.err, x.err ? errText(x.err) : `${x.ms} ms`);
     x = await timed(() => new Promise((resolve, reject) => {
       const img = new Image();
       img.referrerPolicy = 'no-referrer';
@@ -2477,7 +2487,7 @@
       setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), 8000);
       img.src = `${NTFY_SERVER}/v1/health?img=${Date.now()}`;
     }));
-    line('4 Seitenaufruf', !x.err, x.err ? errText(x.err) : `${x.ms} ms (Antwort nicht prüfbar)`);
+    line('5 Seitenaufruf', !x.err, x.err ? errText(x.err) : `${x.ms} ms (Antwort nicht prüfbar)`);
     line('Browser', true, navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 120));
     diagBtn.disabled = false;
   });
