@@ -1450,7 +1450,7 @@
         <span class="ctx-day" id="ctx-day">Tag 1 <span>· Torso</span></span>
         <span class="segs" id="ctx-segs" aria-hidden="true"></span>
       </button>
-      <button class="bell" id="open-sheet" type="button" aria-label="Mitteilung bei 0:00 einstellen">
+      <button class="bell" id="open-sheet" type="button" aria-label="Mitteilung am Ende der Pause einstellen">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>
       </button>
     </div>
@@ -1705,7 +1705,7 @@
       <span class="sheet-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>
       </span>
-      <h2 class="sheet-title" id="sheet-title">Mitteilung bei 0:00</h2>
+      <h2 class="sheet-title" id="sheet-title">Mitteilung am Ende der Pause</h2>
     </div>
     <p class="sheet-text">Kommt über die ntfy-App als kurzes Banner mit Vibration, auch wenn du gerade etwas anderes machst oder das iPhone gesperrt ist.</p>
 
@@ -1945,6 +1945,8 @@
   const parseYmd = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d, 12); };
   const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Läuft die App eingebettet (z. B. in Claude) statt als eigene Web-App?
+  const inFrame = () => { try { return window.self !== window.top; } catch (_) { return true; } };
   const animate = (el, frames, opts) => { try { return el.animate(frames, opts); } catch (_) { return null; } };
 
   const fmtMonthYear = new Intl.DateTimeFormat('de-DE', { month: 'long', year: 'numeric' });
@@ -2191,15 +2193,19 @@
   const pushCovers = () => { const p = currentPush(); return !!(p && p.ok === true); };
 
   // Einfache Anfragen (Text-Body, Parameter in der URL), damit der Browser keine Vorab-Anfrage braucht
+  let ntfyError = '';   // Grund des letzten Fehlschlags: blocked, timeout oder HTTP-Status
   async function ntfy(path, { method = 'POST', body, params } = {}) {
     const ctrl = new AbortController();
     const timeout = setTimeout(() => ctrl.abort(), 8000);
+    ntfyError = '';
     try {
       const qs = params ? `?${new URLSearchParams(params)}` : '';
       const res = await fetch(`${NTFY_SERVER}/${encodeURIComponent(state.ntfy.topic)}${path}${qs}`,
         { method, body, cache: 'no-store', signal: ctrl.signal });
+      if (!res.ok) ntfyError = `http:${res.status}`;
       return res.ok;
-    } catch (_) {
+    } catch (err) {
+      ntfyError = err && err.name === 'AbortError' ? 'timeout' : 'blocked';
       return false;
     } finally {
       clearTimeout(timeout);
@@ -2211,6 +2217,20 @@
   // hinein; ohne Titel zeigt die iPhone-App stattdessen den Kanalnamen. Daher Titel plus unsichtbarer Text.
   function pushContent() {
     return { body: '​', params: { title: 'Pause vorbei', tags: 'stopwatch', priority: '4' } };
+  }
+
+  // Verständliche Meldung zum letzten Fehlschlag
+  function ntfyErrorText() {
+    if (ntfyError.startsWith('http:')) {
+      const code = ntfyError.slice(5);
+      return code === '429'
+        ? 'ntfy nimmt gerade keine Nachrichten an (zu viele in kurzer Zeit). Versuch es in ein paar Minuten noch einmal.'
+        : `ntfy hat die Nachricht abgelehnt (Fehler ${code}).`;
+    }
+    if (ntfyError === 'timeout') return 'ntfy.sh hat nicht geantwortet. Prüf die Internetverbindung.';
+    return inFrame()
+      ? 'Diese Ansicht blockiert die Verbindung zu ntfy.sh. Öffne die App über ihr Symbol auf dem Home-Bildschirm.'
+      : 'ntfy.sh ist nicht erreichbar. Prüf die Internetverbindung.';
   }
 
   function cancelPendingPush() {
@@ -2251,7 +2271,7 @@
     if (mode === 'running' && p) {
       text = p.ok === null ? 'Mitteilung wird geplant'
         : p.ok ? `Mitteilung kommt um ${fmtClock.format(new Date(p.end))}`
-        : 'Keine Verbindung. Mitteilung nicht geplant.';
+        : (inFrame() && ntfyError === 'blocked' ? 'Diese Ansicht blockiert ntfy. Mitteilung nicht geplant.' : 'Keine Verbindung. Mitteilung nicht geplant.');
     }
     if (text) noteText.textContent = text;
     noteEl.classList.toggle('is-shown', !!text);
@@ -2349,9 +2369,7 @@
     const ok = await ntfy('', { body, params });
     testBtn.disabled = false;
     testStatus.classList.toggle('is-warn', !ok);
-    testStatus.textContent = ok
-      ? 'Gesendet. Das Banner sollte gleich erscheinen.'
-      : 'Senden fehlgeschlagen. Prüf die Internetverbindung.';
+    testStatus.textContent = ok ? 'Gesendet. Das Banner sollte gleich erscheinen.' : ntfyErrorText();
   });
 
   // Sheet nach unten wegwischen
@@ -3497,7 +3515,7 @@
       }
     }
     // Als eigene Web-App (außerhalb von Claude): Teilen-Menü des iPhones, sonst normaler Download
-    if (!window.claude) {
+    if (!inFrame()) {
       const file = new File([csv], filename, { type: 'text/csv' });
       try {
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
