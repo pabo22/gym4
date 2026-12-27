@@ -857,6 +857,9 @@
     padding: 8px 20px calc(var(--safe-bottom) + 20px);
     border-radius: 28px 28px 0 0;
     background: var(--surface);
+    max-height: calc(100% - var(--safe-top) - 12px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     box-shadow: 0 -24px 60px -24px rgba(0, 0, 0, 0.4);
     transform: translateY(105%);
     transition: transform 260ms var(--ease-out);
@@ -957,6 +960,23 @@
   .btn[disabled] { opacity: 0.55; }
   .test-status { min-height: 20px; font-size: 14px; text-align: center; color: var(--muted); }
   .test-status.is-warn { color: var(--warn); }
+  .diag {
+    list-style: none;
+    display: grid;
+    gap: 6px;
+    max-height: 34vh;
+    overflow-y: auto;
+    padding: 12px 14px;
+    border-radius: 16px;
+    background: var(--bg);
+    font: 500 13px/1.35 ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--muted);
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .diag b { color: var(--fg); font-weight: 650; }
+  .diag .ok { color: var(--accent-ink); }
+  .diag .bad { color: var(--warn); }
 
   /* ---------------------------- Plan-Auswahl ---------------------------- */
   .plan-bar {
@@ -1723,6 +1743,8 @@
     <div class="sheet-actions">
       <button class="btn btn-soft press" id="push-test" type="button">Testnachricht senden</button>
       <p class="test-status" id="test-status" aria-live="polite"></p>
+      <button class="btn btn-soft press" id="push-diag" type="button">Verbindung prüfen</button>
+      <ul class="diag" id="diag-out" hidden></ul>
       <button class="btn btn-main press" id="sheet-done" type="button">Fertig</button>
     </div>
   </section>
@@ -2413,6 +2435,51 @@
     testStatus.textContent = ok
       ? (ntfyVia === 1 ? 'Gesendet. Das Banner sollte gleich erscheinen.' : `Abgeschickt über Weg ${ntfyVia}, ohne Bestätigung von ntfy. Das Banner sollte gleich erscheinen.`)
       : ntfyErrorText();
+  });
+
+  // Verbindung prüfen: jeder Versandweg einzeln, ohne eine Mitteilung auszulösen
+  // (firebase=no: kein Push aufs Handy, cache=no: nichts wird gespeichert)
+  const diagBtn = $('push-diag');
+  const diagOut = $('diag-out');
+  diagBtn.addEventListener('click', async () => {
+    haptic();
+    diagBtn.disabled = true;
+    diagOut.hidden = false;
+    diagOut.innerHTML = '';
+    const line = (label, ok, detail) => {
+      const li = document.createElement('li');
+      li.innerHTML = `<b>${esc(label)}</b> <span class="${ok ? 'ok' : 'bad'}">${ok ? 'OK' : 'Fehler'}</span>${detail ? ` · ${esc(detail)}` : ''}`;
+      diagOut.appendChild(li);
+    };
+    const timed = async (fn) => {
+      const ctrl = new AbortController();
+      const t0 = performance.now();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try { const r = await fn(ctrl.signal); return { r, ms: Math.round(performance.now() - t0) }; }
+      catch (err) { return { err, ms: Math.round(performance.now() - t0) }; }
+      finally { clearTimeout(timer); }
+    };
+    const errText = err => (err && err.name === 'AbortError' ? 'keine Antwort nach 8 s' : `${(err && err.name) || 'Error'}: ${(err && err.message) || '?'}`);
+    const topic = encodeURIComponent(state.ntfy.topic);
+    const probe = `${NTFY_SERVER}/${topic}/d${Date.now().toString(36)}?firebase=no&cache=no&title=Verbindungstest`;
+
+    line('Seite', true, `${location.origin || location.protocol} · online: ${navigator.onLine ? 'ja' : 'nein'}`);
+    let x = await timed(sig => fetch(`${NTFY_SERVER}/v1/health`, { signal: sig }));
+    line('1 Abruf', !x.err && x.r.ok, x.err ? errText(x.err) : `HTTP ${x.r.status} · ${x.ms} ms`);
+    x = await timed(sig => fetch(probe, { method: 'POST', body: 'test', signal: sig }));
+    line('2 Senden', !x.err && x.r.ok, x.err ? errText(x.err) : `HTTP ${x.r.status} · ${x.ms} ms`);
+    x = await timed(sig => fetch(probe, { method: 'POST', body: 'test', mode: 'no-cors', signal: sig }));
+    line('3 Senden ohne Antwort', !x.err, x.err ? errText(x.err) : `${x.ms} ms`);
+    x = await timed(() => new Promise((resolve, reject) => {
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer';
+      img.onload = img.onerror = () => resolve(null);
+      setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), 8000);
+      img.src = `${NTFY_SERVER}/v1/health?img=${Date.now()}`;
+    }));
+    line('4 Seitenaufruf', !x.err, x.err ? errText(x.err) : `${x.ms} ms (Antwort nicht prüfbar)`);
+    line('Browser', true, navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 120));
+    diagBtn.disabled = false;
   });
 
   // Sheet nach unten wegwischen
