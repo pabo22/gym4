@@ -2194,33 +2194,62 @@
 
   // Einfache Anfragen (Text-Body, Parameter in der URL), damit der Browser keine Vorab-Anfrage braucht
   let ntfyError = '';   // Grund des letzten Fehlschlags: blocked, timeout oder HTTP-Status
+  let ntfyVia = 0;      // Weg, über den die letzte Nachricht rausging (1, 2 oder 3), für die Fehlersuche
   async function ntfy(path, { method = 'POST', body, params } = {}) {
+    const topic = encodeURIComponent(state.ntfy.topic);
     const qs = params ? `?${new URLSearchParams(params)}` : '';
-    const url = `${NTFY_SERVER}/${encodeURIComponent(state.ntfy.topic)}${path}${qs}`;
+    const url = `${NTFY_SERVER}/${topic}${path}${qs}`;
+    // Bewusst ohne cache-Option und ohne eigene Kopfzeilen: Safari hängt sonst Kopfzeilen an,
+    // die eine Vorab-Anfrage erzwingen bzw. den Versand ohne Antwort ganz verbieten.
     const attempt = async extra => {
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 8000);
-      try { return await fetch(url, { method, body, cache: 'no-store', signal: ctrl.signal, ...extra }); }
+      try { return await fetch(url, { method, body, signal: ctrl.signal, ...extra }); }
       finally { clearTimeout(timeout); }
     };
     ntfyError = '';
+    ntfyVia = 0;
+    // Weg 1: normale Anfrage mit Antwort
     try {
       const res = await attempt({});
       if (!res.ok) ntfyError = `http:${res.status}`;
+      ntfyVia = 1;
       return res.ok;
     } catch (err) {
       if (err && err.name === 'AbortError') { ntfyError = 'timeout'; return false; }
     }
-    // Die Antwort von ntfy kam nicht an (z. B. weil ein Filter oder die Ansicht sie verschluckt).
-    // Zweiter Versuch ohne Antwort zu lesen: Die Anfrage selbst erreicht ntfy dann trotzdem.
-    // Weil jede Nachricht eine feste Kennung hat, entsteht dabei keine doppelte Mitteilung.
+    // Weg 2: Anfrage zustellen, ohne die Antwort zu lesen
     try {
       await attempt({ mode: 'no-cors' });
+      ntfyVia = 2;
       return true;
-    } catch (err) {
-      ntfyError = err && err.name === 'AbortError' ? 'timeout' : 'blocked';
+    } catch (_) { /* weiter mit Weg 3 */ }
+    // Weg 3: wie ein normaler Seitenaufruf (ntfy nimmt Nachrichten auch per GET an).
+    // Nur auf der eigenen Web-App-Seite, in eingebetteten Ansichten ist das ohnehin gesperrt.
+    if (/github\.io$/.test(location.hostname) || location.protocol === 'file:') {
+      let getUrl = url;
+      if (method !== 'GET') {
+        const q = new URLSearchParams(params || {});
+        if (typeof body === 'string' && body) q.set('message', body);
+        const seq = path.match(/^\/([-_A-Za-z0-9]{1,64})$/);
+        if (seq) q.set('sid', seq[1]);   // feste Kennung, wie beim Versand über Weg 1
+        getUrl = `${NTFY_SERVER}/${topic}/publish?${q}`;
+      }
+      const sent = await new Promise(resolve => {
+        const img = new Image();
+        img.referrerPolicy = 'no-referrer';
+        const done = ok => { clearTimeout(t); img.onload = img.onerror = null; resolve(ok); };
+        const t = setTimeout(() => done(false), 8000);
+        // ntfy antwortet mit Text statt Bild: auch "onerror" heißt hier, dass die Anfrage angekommen ist
+        img.onload = img.onerror = () => done(true);
+        img.src = getUrl;
+      });
+      if (sent) { ntfyVia = 3; return true; }
+      ntfyError = 'timeout';
       return false;
     }
+    ntfyError = 'blocked';
+    return false;
   }
 
   // Inhalt des Banners: nur "⏱ Pause vorbei".
@@ -2381,7 +2410,9 @@
     const ok = await ntfy(`/t${Date.now().toString(36)}`, { body, params });
     testBtn.disabled = false;
     testStatus.classList.toggle('is-warn', !ok);
-    testStatus.textContent = ok ? 'Gesendet. Das Banner sollte gleich erscheinen.' : ntfyErrorText();
+    testStatus.textContent = ok
+      ? (ntfyVia === 1 ? 'Gesendet. Das Banner sollte gleich erscheinen.' : `Abgeschickt über Weg ${ntfyVia}, ohne Bestätigung von ntfy. Das Banner sollte gleich erscheinen.`)
+      : ntfyErrorText();
   });
 
   // Sheet nach unten wegwischen
