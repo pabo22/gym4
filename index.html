@@ -1770,7 +1770,16 @@
      Konfiguration: hier anpassen
      ================================================================= */
   const REST_SECONDS = 180;                                     // Pausenlänge (3 Minuten)
-  const SHORTCUT_URL = 'shortcuts://run-shortcut?name=Vibrieren'; // Rückfall, wenn ntfy nicht erreichbar ist
+  const SHORTCUT_URL = 'shortcuts://run-shortcut?name=Vibrieren'; // Rückfall, wenn keine Mitteilung geplant werden konnte
+
+  // Läuft die Seite in der iPhone-App "Gym"? Die App stellt eine Brücke namens "gym" bereit
+  // (WKScriptMessageHandlerWithReply): postMessage(...) liefert ein Promise mit der Antwort der App.
+  const nativeBridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.gym;
+  const isNative = !!nativeBridge;
+  const nativeCall = async msg => {
+    try { return (await nativeBridge.postMessage(msg)) || { ok: false, error: 'empty' }; }
+    catch (_) { return { ok: false, error: 'bridge' }; }
+  };
   const NTFY_SERVER = 'https://ntfy.sh';
   const NTFY_TOPIC = 'gym-pause-ft6455';                         // Kanal, den die ntfy-App abonniert hat
   const DEFAULT_SETS = 3;
@@ -1989,6 +1998,7 @@
 
   // Haptisches Tick auf iOS 18+ (Switch-Trick), Vibration API auf Android. Wirkt nur bei direkter Nutzerinteraktion.
   function haptic() {
+    if (isNative) { nativeCall({ type: 'haptic' }); return; }
     try {
       if (navigator.vibrate) { navigator.vibrate(12); return; }
       const label = document.createElement('label');
@@ -2171,6 +2181,7 @@
   }
 
   function triggerShortcut() {
+    if (isNative) { nativeCall({ type: 'vibrate' }); return; }   // in der App: direkt vibrieren
     // Kann von iOS ohne direkte Nutzerinteraktion blockiert werden. Dafür gibt es den Button.
     try { window.location.href = SHORTCUT_URL; } catch (_) {}
   }
@@ -2196,6 +2207,7 @@
 
   // Bildschirm während der Pause wach halten, damit 0:00 live erreicht wird
   async function requestWakeLock() {
+    if (isNative) { nativeCall({ type: 'awake', on: true }); return; }
     try {
       if (!('wakeLock' in navigator) || wakeLock || document.visibilityState !== 'visible') return;
       wakeLock = await navigator.wakeLock.request('screen');
@@ -2203,6 +2215,7 @@
     } catch (_) { wakeLock = null; }
   }
   function releaseWakeLock() {
+    if (isNative) { nativeCall({ type: 'awake', on: false }); return; }
     try { if (wakeLock) wakeLock.release(); } catch (_) {}
     wakeLock = null;
   }
@@ -2218,7 +2231,7 @@
   const bellBtn = $('open-sheet');
   const fmtClock = new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit' });
 
-  const pushOn = () => state.ntfy.enabled && !!state.ntfy.relay && !!state.ntfy.key;
+  const pushOn = () => state.ntfy.enabled && (isNative || (!!state.ntfy.relay && !!state.ntfy.key));
   const currentPush = () => (state.push && state.push.end === state.timerEnd ? state.push : null);
   const pushCovers = () => { const p = currentPush(); return !!(p && p.ok === true); };
 
@@ -2228,6 +2241,16 @@
   let ntfyError = '';   // Grund des letzten Fehlschlags
   async function relay(action, payload = {}) {
     ntfyError = '';
+    // In der iPhone-App plant das iPhone die Mitteilung selbst: kein ntfy, keine Weiterleitung nötig
+    if (isNative) {
+      const msg = action === 'send' ? { type: 'schedule', id: payload.sid, seconds: payload.delay || 1 }
+        : action === 'delete' ? { type: 'cancel', id: payload.sid }
+        : { type: 'permission' };
+      const r = await nativeCall(msg);
+      if (r.ok) return true;
+      ntfyError = r.error === 'denied' ? 'denied' : 'native';
+      return false;
+    }
     if (!state.ntfy.relay || !state.ntfy.key) { ntfyError = 'setup'; return false; }
     const ctrl = new AbortController();
     const timeout = setTimeout(() => ctrl.abort(), 10000);
@@ -2257,6 +2280,8 @@
   // Verständliche Meldung zum letzten Fehlschlag
   function ntfyErrorText() {
     switch (ntfyError) {
+      case 'denied': return 'Mitteilungen sind für Gym ausgeschaltet. Erlaube sie in den iPhone-Einstellungen unter Mitteilungen → Gym.';
+      case 'native': return 'Das iPhone konnte die Mitteilung nicht planen.';
       case 'setup': return 'Trag oben die Adresse der Weiterleitung und den Schlüssel ein.';
       case 'key': return 'Der Schlüssel stimmt nicht mit dem im Worker (KEY) überein.';
       case 'relay-setup': return 'Im Worker fehlen noch TOPIC oder KEY.';
@@ -2331,6 +2356,15 @@
   const testBtn = $('push-test');
   const testStatus = $('test-status');
   const RELAY_HELP = relayHelp.textContent;
+  if (isNative) {
+    relayField.hidden = true;
+    keyField.hidden = true;
+    $('push-diag').hidden = true;
+    document.querySelector('#sheet .sheet-text').textContent =
+      'Kommt direkt vom iPhone als Mitteilung mit Ton und Vibration, auch wenn die App geschlossen oder das iPhone gesperrt ist.';
+    const dataText = document.querySelector('.data-text');
+    if (dataText) dataText.textContent = 'Pläne, Gewichte und alle Trainings liegen nur in dieser App. Sichere sie als CSV-Datei, um sie später oder auf einem anderen Gerät wieder einzuspielen.';
+  }
 
   function syncSheet() {
     pushToggle.checked = state.ntfy.enabled;
@@ -3602,6 +3636,12 @@
         if (code === 'declined') { setDataStatus('Export abgebrochen.'); return; }
         if (code === 'rate_limited') { setDataStatus('Es ist noch ein Speichern-Fenster offen. Versuch es gleich noch einmal.', true); return; }
       }
+    }
+    // In der iPhone-App: Teilen-Menü der App (dort "In Dateien sichern")
+    if (isNative) {
+      const r = await nativeCall({ type: 'share', filename, text: csv });
+      setDataStatus(r.ok ? `${filename} gesichert.` : r.error === 'declined' ? 'Export abgebrochen.' : 'Export hat nicht geklappt.', !r.ok && r.error !== 'declined');
+      return;
     }
     // Als eigene Web-App (außerhalb von Claude): Teilen-Menü des iPhones, sonst normaler Download
     if (!inFrame()) {
